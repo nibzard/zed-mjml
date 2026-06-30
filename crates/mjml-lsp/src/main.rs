@@ -9,20 +9,27 @@ mod rules;
 mod scanner;
 mod validate;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
-use lsp_server::{Connection, Message, Notification, Response};
+use lsp_server::{Connection, Message, Notification, Request as ServerRequest, Response};
 use lsp_types::notification::Notification as _;
-use lsp_types::request::{CodeActionRequest, Completion, HoverRequest, Request as _};
+use lsp_types::request::{
+    ApplyWorkspaceEdit, CodeActionRequest, Completion, HoverRequest, Request as _,
+};
 use lsp_types::{
     notification::{
         DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, PublishDiagnostics,
     },
+    ApplyWorkspaceEditParams, CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams,
     CodeActionProviderCapability, CompletionOptions, Diagnostic, DiagnosticSeverity,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     HoverProviderCapability, InitializeParams, Position, PublishDiagnosticsParams, Range,
-    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
+    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Uri,
+    WorkspaceEdit,
 };
 
 fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
@@ -63,6 +70,12 @@ fn main_loop(
 ) -> Result<(), Box<dyn Error + Sync + Send>> {
     let _init_params: InitializeParams = serde_json::from_value(params)?;
     let mut documents: HashMap<Uri, String> = HashMap::new();
+    // Spike state: a per-action id counter and the set of marker nonces already
+    // handled. The nonce makes each applied marker distinguishable; the set
+    // ensures the applyEdit strip's didChange is a no-op, so we fire exactly
+    // once per selection (not once per keystroke under FULL sync).
+    let next_id = AtomicU64::new(1);
+    let handled: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
 
     for msg in &connection.receiver {
         match msg {
@@ -73,7 +86,11 @@ fn main_loop(
                 let resp = match req.method.as_str() {
                     Completion::METHOD => completion::handle(&req, &documents),
                     HoverRequest::METHOD => hover::handle(&req, &documents),
-                    CodeActionRequest::METHOD => code_action::handle(&req),
+                    CodeActionRequest::METHOD => {
+                        let mut r = code_action::handle(&req);
+                        append_preview_probe(&mut r, &req, &documents, &next_id);
+                        r
+                    }
                     _ => Response::new_err(
                         req.id.clone(),
                         lsp_server::ErrorCode::MethodNotFound as i32,
@@ -83,10 +100,16 @@ fn main_loop(
                 connection.sender.send(Message::Response(resp))?;
             }
             Message::Notification(notification) => {
-                handle_notification(connection, &notification, &mut documents)?;
+                handle_notification(
+                    connection,
+                    &notification,
+                    &mut documents,
+                    &next_id,
+                    &handled,
+                )?;
             }
-            Message::Response(_) => {
-                // We don't send requests, so we don't expect responses.
+            Message::Response(resp) => {
+                log_apply_edit_response(&resp);
             }
         }
     }
@@ -99,6 +122,8 @@ fn handle_notification(
     connection: &Connection,
     notification: &Notification,
     documents: &mut HashMap<Uri, String>,
+    next_id: &AtomicU64,
+    handled: &Mutex<HashSet<String>>,
 ) -> Result<(), Box<dyn Error + Sync + Send>> {
     match notification.method.as_str() {
         DidOpenTextDocument::METHOD => {
@@ -118,6 +143,7 @@ fn handle_notification(
                 let uri = params.text_document.uri;
                 documents.insert(uri.clone(), change.text.clone());
                 validate_and_publish(connection, &uri, &change.text)?;
+                handle_preview_marker(connection, &uri, &change.text, next_id, handled)?;
             }
         }
         DidCloseTextDocument::METHOD => {
@@ -430,6 +456,174 @@ fn position_to_offset(text: &str, pos: Position) -> usize {
     text.len()
 }
 
+/// Appends a no-`command` "Open Preview" CodeAction whose edit inserts a unique
+/// marker comment at EOF. Selecting the action applies the edit; the resulting
+/// didChange is the only available server-side selection signal in Zed (which
+/// has no `workspace/executeCommand`).
+fn append_preview_probe(
+    resp: &mut Response,
+    req: &ServerRequest,
+    documents: &HashMap<Uri, String>,
+    next_id: &AtomicU64,
+) {
+    let Ok(params) = serde_json::from_value::<CodeActionParams>(req.params.clone()) else {
+        return;
+    };
+    let only: Vec<String> = params
+        .context
+        .only
+        .as_ref()
+        .map(|kinds| kinds.iter().map(|k| k.as_str().to_string()).collect())
+        .unwrap_or_default();
+    eprintln!(
+        "SPIKE codeAction request only={only:?} diagnostics={}",
+        params.context.diagnostics.len()
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .write(true)
+        .open("/tmp/mjml-spike.log")
+    {
+        let _ = writeln!(
+            f,
+            "codeAction request only={only:?} diagnostics={}",
+            params.context.diagnostics.len()
+        );
+    }
+    let uri = params.text_document.uri;
+    let nonce = next_id.fetch_add(1, Ordering::SeqCst);
+    let marker = format!("<!--mjml-preview-{nonce}-->");
+    let eof = documents
+        .get(&uri)
+        .map(|text| byte_offset_to_position(text, text.len()))
+        .unwrap_or_else(|| Position::new(0, 0));
+    let action = CodeAction {
+        title: "Open Preview in Browser (probe)".to_string(),
+        kind: Some(CodeActionKind::EMPTY),
+        edit: Some(WorkspaceEdit {
+            changes: Some({
+                let mut changes = HashMap::new();
+                changes.insert(
+                    uri,
+                    vec![TextEdit {
+                        range: Range::new(eof, eof),
+                        new_text: marker,
+                    }],
+                );
+                changes
+            }),
+            document_changes: None,
+            change_annotations: None,
+        }),
+        ..Default::default()
+    };
+    if let Some(val) = resp.result.as_mut() {
+        if let Some(arr) = val.as_array_mut() {
+            if let Ok(action_val) = serde_json::to_value(CodeActionOrCommand::CodeAction(action)) {
+                arr.push(action_val);
+            }
+        }
+    }
+}
+
+/// On the first sighting of a marker nonce, fires the probe (logs + records to
+/// /tmp/mjml-spike.log) and asks the client to strip the marker via
+/// `workspace/applyEdit`. Later sightings of the same nonce are no-ops.
+fn handle_preview_marker(
+    connection: &Connection,
+    uri: &Uri,
+    text: &str,
+    next_id: &AtomicU64,
+    handled: &Mutex<HashSet<String>>,
+) -> Result<(), Box<dyn Error + Sync + Send>> {
+    let Some((nonce, start, end)) = find_preview_marker(text) else {
+        return Ok(());
+    };
+    {
+        let mut guard = handled.lock().expect("handled mutex poisoned");
+        if guard.contains(&nonce) {
+            eprintln!("SPIKE noop nonce={nonce} (already handled)");
+            return Ok(());
+        }
+        guard.insert(nonce.clone());
+    }
+
+    eprintln!("SPIKE FIRE nonce={nonce} uri={uri:?}");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .write(true)
+        .open("/tmp/mjml-spike.log")
+    {
+        let _ = writeln!(f, "fire nonce={nonce} uri={uri:?}");
+    }
+
+    let req_id = next_id.fetch_add(1, Ordering::SeqCst) as i32;
+    let range = span_to_range(text, start, end);
+    strip_marker_via_apply_edit(connection, req_id, uri, range)?;
+    Ok(())
+}
+
+/// Finds a `<!--mjml-preview-<nonce>-->` marker, returning (nonce, byte_start, byte_end).
+fn find_preview_marker(text: &str) -> Option<(String, usize, usize)> {
+    const START: &str = "<!--mjml-preview-";
+    let start = text.find(START)?;
+    let after = &text[start + START.len()..];
+    let end_rel = after.find("-->")?;
+    let nonce = after[..end_rel].to_string();
+    let end = start + START.len() + end_rel + "-->".len();
+    Some((nonce, start, end))
+}
+
+/// Sends a `workspace/applyEdit` request removing the marker range.
+fn strip_marker_via_apply_edit(
+    connection: &Connection,
+    id: i32,
+    uri: &Uri,
+    range: Range,
+) -> Result<(), Box<dyn Error + Sync + Send>> {
+    let params = ApplyWorkspaceEditParams {
+        label: Some("Remove MJML preview probe marker".to_string()),
+        edit: WorkspaceEdit {
+            changes: Some({
+                let mut changes = HashMap::new();
+                changes.insert(
+                    uri.clone(),
+                    vec![TextEdit {
+                        range,
+                        new_text: String::new(),
+                    }],
+                );
+                changes
+            }),
+            document_changes: None,
+            change_annotations: None,
+        },
+    };
+    let req = ServerRequest {
+        id: lsp_server::RequestId::from(id),
+        method: ApplyWorkspaceEdit::METHOD.to_string(),
+        params: serde_json::to_value(&params)?,
+    };
+    connection.sender.send(Message::Request(req))?;
+    Ok(())
+}
+
+/// Logs the result of a `workspace/applyEdit` response (for spike verification).
+fn log_apply_edit_response(resp: &Response) {
+    let applied = resp
+        .result
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.get("applied"))
+        .and_then(|v| v.as_bool());
+    eprintln!(
+        "SPIKE applyEdit response id={:?} applied={applied:?}",
+        resp.id
+    );
+}
+
 /// Sends a publishDiagnostics notification to the client.
 fn publish_diagnostics(
     connection: &Connection,
@@ -450,3 +644,28 @@ fn publish_diagnostics(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod spike_tests {
+    use super::*;
+
+    #[test]
+    fn finds_marker_nonce_and_span() {
+        let text = "<mjml><mj-body/></mjml><!--mjml-preview-42-->";
+        let (nonce, start, end) = find_preview_marker(text).expect("marker should be found");
+        assert_eq!(nonce, "42");
+        assert_eq!(&text[start..end], "<!--mjml-preview-42-->");
+    }
+
+    #[test]
+    fn returns_none_when_no_marker() {
+        assert!(find_preview_marker("<mjml></mjml>").is_none());
+    }
+
+    #[test]
+    fn eof_position_at_end_of_document() {
+        let text = "line1\nline2";
+        let pos = byte_offset_to_position(text, text.len());
+        assert_eq!(pos, Position::new(1, 5));
+    }
+}
